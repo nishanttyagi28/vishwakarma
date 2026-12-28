@@ -40,6 +40,7 @@ from forge.ledger import (
     KIND_REPORT,
     KIND_RETRY,
     KIND_VERDICT,
+    KIND_WORKTREE,
     READY,
     LedgerError,
     TaskLedger,
@@ -65,6 +66,12 @@ from forge.prompting import (
 from forge.prompting.package import TaskPackage, package_hash
 from forge.runtime.agent import COMPLETED, AgentRuntime, RunResult
 from forge.runtime.tools import ToolExecutor
+from forge.worktree import (
+    ConflictResult,
+    WorktreeError,
+    WorktreeHandle,
+    WorktreeManager,
+)
 
 
 def _now() -> str:
@@ -127,6 +134,8 @@ class ChiefEngineer:
         max_steps_per_run: int = 30,
         mission_id: str = "",
         plugins: PluginRegistry | None = None,
+        worktree_isolation: bool = False,
+        worktree_manager: WorktreeManager | None = None,
     ) -> None:
         self.config = config
         self.ledger = ledger
@@ -140,6 +149,8 @@ class ChiefEngineer:
         self.max_steps = max_steps_per_run
         self.mission_id = mission_id
         self.plugins = plugins or PluginRegistry()
+        self.worktree_isolation = worktree_isolation
+        self.worktree_manager = worktree_manager
 
     # --- PA pipeline ----------------------------------------------------------
     # ADR-0004: PA curation is single-shot structured judgement, not a ReAct
@@ -262,17 +273,119 @@ class ChiefEngineer:
             return None
         return max(set(prefixes), key=prefixes.count)
 
+    # --- isolated worktrees (V2-001) ------------------------------------------
+
+    def _worktree_repo_root(self) -> Path:
+        candidates = [Path(p).resolve() for p in self.config.workspaces.values()]
+        for candidate in candidates:
+            if (candidate / ".git").exists():
+                return candidate
+        if candidates:
+            return candidates[0]
+        return Path.cwd()
+
+    def _worktree_manager(self) -> WorktreeManager:
+        if self.worktree_manager is None:
+            self.worktree_manager = WorktreeManager(self._worktree_repo_root())
+        return self.worktree_manager
+
+    def _workspace_context(
+        self, worktree: WorktreeHandle | None
+    ) -> tuple[PermissionChecker, dict[str, str]]:
+        if worktree is None:
+            return self.checker, dict(self.config.workspaces)
+        manager = self._worktree_manager()
+        repo_root = manager.repo_root.resolve()
+        workspaces: dict[str, str] = {
+            name: str(path) for name, path in self.checker.workspaces.items()
+        }
+        for name, path in self.config.workspaces.items():
+            workspaces.setdefault(name, path)
+        worktree_root = worktree.path.resolve()
+        for name, path in list(workspaces.items()):
+            resolved = Path(path).resolve()
+            if resolved.is_relative_to(repo_root):
+                relative = resolved.relative_to(repo_root)
+                if relative == Path("."):
+                    workspaces[name] = str(worktree_root)
+                else:
+                    workspaces[name] = str(worktree_root / relative)
+        checker = PermissionChecker(self.checker.grants, workspaces)
+        return checker, workspaces
+
+    def _worktree_metadata(
+        self, worktree: WorktreeHandle, diff_files: list[str], insertions: int,
+        deletions: int, conflict: ConflictResult,
+    ) -> dict[str, object]:
+        return {
+            "action": "update",
+            "task_id": worktree.task_id,
+            "branch": worktree.branch,
+            "worktree_path": str(worktree.path),
+            "repo_root": str(self._worktree_manager().repo_root),
+            "base_ref": worktree.base_ref,
+            "files_changed": diff_files,
+            "insertions": insertions,
+            "deletions": deletions,
+            "has_conflicts": conflict.has_conflicts,
+            "conflicting_files": conflict.conflicting_files,
+        }
+
+    def _worktree_failure(
+        self, task: TaskRecord, parent_id: str, stage: str, detail: str,
+    ) -> TaskOutcome:
+        fail_id = self._trace(
+            task.id, sender="chief", receiver="worktree_manager",
+            kind=KIND_FAILURE, parent=parent_id, objective=task.title,
+            status="failed", detail={"error": detail, "stage": stage},
+        )
+        out = self.ledger.escalate(task.id, "chief", f"{stage}: {detail}")
+        self._trace(task.id, sender="chief", receiver="founder",
+                    kind=KIND_BLOCK, parent=fail_id, objective=task.title,
+                    status="blocked", detail={"reason": detail})
+        self.journal.record("escalate", f"{stage} failed for {task.id}: {detail}",
+                            task_id=task.id)
+        return TaskOutcome(task_id=task.id, status=out.status,
+                           outcome_class=OUTCOME_BLOCKED, detail=detail)
+
+    def _cleanup_worktree(self, task: TaskRecord, worktree: WorktreeHandle,
+                          reason: str, delete_branch: bool) -> None:
+        error = ""
+        try:
+            self._worktree_manager().cleanup(task.id, delete_branch=delete_branch)
+        except WorktreeError as exc:
+            error = str(exc)
+        last = self.ledger.handoffs_for(task.id)
+        parent = last[-1].id if last else None
+        detail: dict[str, object] = {
+            "action": "cleanup",
+            "task_id": task.id,
+            "branch": worktree.branch,
+            "worktree_path": str(worktree.path),
+            "delete_branch": delete_branch,
+            "reason": reason,
+        }
+        if error:
+            detail["error"] = error
+        self._trace(
+            task.id, sender="chief", receiver="worktree_manager",
+            kind=KIND_WORKTREE, parent=parent, objective=task.title,
+            status="failed" if error else "completed", detail=detail,
+        )
+
     def _run_specialist(self, task: TaskRecord, package: TaskPackage, run_id: str,
-                        feedback: str = "") -> RunResult:
+                        feedback: str = "",
+                        checker: PermissionChecker | None = None) -> RunResult:
         role = task.assignee_role
-        tools = ToolExecutor(self.checker, role,
+        active_checker = checker or self.checker
+        tools = ToolExecutor(active_checker, role,
                              default_workspace=self._default_workspace(package),
                              ledger=self.ledger)
         agent = AgentRuntime(
             model=self.models[role],
             tools=tools,
             role=role,
-            mission=self.checker.grants[role].mission,
+            mission=active_checker.grants[role].mission,
             max_steps=self.max_steps,
             transcript_dir=self.transcript_dir,
         )
@@ -280,19 +393,21 @@ class ChiefEngineer:
         if feedback:
             feedback_block = "\n\nREVIEW FEEDBACK (address exactly these):\n" + feedback
 
-        context = render(package, self.checker) + feedback_block
+        context = render(package, active_checker) + feedback_block
         return agent.run(run_id, context)
 
     def _run_reviewer(self, task: TaskRecord, specialist: RunResult,
-                      gates: GatesReport, run_id: str) -> RunResult:
+                      gates: GatesReport, run_id: str,
+                      checker: PermissionChecker | None = None) -> RunResult:
         role = self.reviewer_role
-        tools = ToolExecutor(self.checker, role, ledger=self.ledger)
+        active_checker = checker or self.checker
+        tools = ToolExecutor(active_checker, role, ledger=self.ledger)
         files = specialist.report.files_changed if specialist.report else []
         agent = AgentRuntime(
             model=self.models[role],
             tools=tools,
             role=role,
-            mission=self.checker.grants[role].mission,
+            mission=active_checker.grants[role].mission,
             max_steps=min(self.max_steps, 8),
             transcript_dir=self.transcript_dir,
         )
@@ -506,8 +621,9 @@ class ChiefEngineer:
         return verdict, findings, verdict_id
 
     def _attempt(self, task: TaskRecord, package: TaskPackage, last_id: str,
-                 revision: int) -> _Attempt:
+                 revision: int, worktree: WorktreeHandle | None = None) -> _Attempt:
         """One dispatch -> implementation -> gates -> independent review cycle."""
+        checker, workspaces = self._workspace_context(worktree)
         dispatch_id = self._trace(
             task.id, sender="chief", receiver=task.assignee_role,
             kind=KIND_DISPATCH, parent=last_id, objective=task.title,
@@ -517,7 +633,7 @@ class ChiefEngineer:
             detail={"revision": revision},
         )
         sp_result = self._run_specialist(
-            task, package, f"sp-{task.id}-{revision}-{_tag()}"
+            task, package, f"sp-{task.id}-{revision}-{_tag()}", checker=checker
         )
         self._record_usage(task.id, sp_result, task.assignee_role)
         reason = self._budget_reason(task.id)
@@ -541,6 +657,36 @@ class ChiefEngineer:
                 "tools": self._tool_summary(sp_result.transcript_path),
             },
         )
+        gates_parent = report_id
+        if worktree is not None:
+            try:
+                manager = self._worktree_manager()
+                diff = manager.diff_summary(task.id)
+                conflict = manager.check_conflicts(task.id)
+            except WorktreeError as exc:
+                return _Attempt(outcome=self._worktree_failure(
+                    task, dispatch_id, "worktree inspection", str(exc)
+                ))
+            metadata = self._worktree_metadata(
+                worktree, diff.files_changed, diff.insertions, diff.deletions,
+                conflict,
+            )
+            update_id = self._trace(
+                task.id, sender="chief", receiver="worktree_manager",
+                kind=KIND_WORKTREE, parent=report_id, objective=task.title,
+                status="completed" if not conflict.has_conflicts else "failed",
+                detail=metadata,
+            )
+            gates_parent = update_id
+            if conflict.has_conflicts:
+                files = ", ".join(conflict.conflicting_files) or "(unknown files)"
+                reason = (
+                    f"merge conflict on task branch {worktree.branch} "
+                    f"with target HEAD: {files}"
+                )
+                return _Attempt(outcome=self._worktree_failure(
+                    task, update_id, "merge conflict", reason
+                ))
         self.ledger.submit_for_review(
             task.id, task.assignee_role, sp_result.report.summary
         )
@@ -550,17 +696,18 @@ class ChiefEngineer:
         specs = [g for name, ws_gates in self.config.gates.items()
                  if name in gate_ws for g in ws_gates]
         gates = run_gates_for_task(
-            self.ledger, task.id, specs, self.config.workspaces,
+            self.ledger, task.id, specs, workspaces,
             gate_runners=self.plugins.gate_runners,
         )
         gates_id = self._trace(
             task.id, sender="chief", receiver="gate_runner",
-            kind=KIND_GATES, parent=report_id, objective=task.title,
+            kind=KIND_GATES, parent=gates_parent, objective=task.title,
             verified=gates.passed,
             detail={"summary": gates.summary()},
         )
         review = self._run_reviewer(
-            task, sp_result, gates, f"rv-{task.id}-{revision}-{_tag()}"
+            task, sp_result, gates, f"rv-{task.id}-{revision}-{_tag()}",
+            checker=checker,
         )
         rv_dispatch_id = self._trace(
             task.id, sender="chief", receiver=self.reviewer_role,
@@ -656,13 +803,50 @@ class ChiefEngineer:
             return failure
         assert package is not None and pa_id is not None
         last_id = pa_id
+        worktree: WorktreeHandle | None = None
+        if self.worktree_isolation:
+            try:
+                manager = self._worktree_manager()
+                worktree = manager.create(task.id)
+            except WorktreeError as exc:
+                return self._worktree_failure(
+                    task, pa_id, "worktree creation", str(exc)
+                )
+            create_id = self._trace(
+                task.id, sender="chief", receiver="worktree_manager",
+                kind=KIND_WORKTREE, parent=pa_id, objective=task.title,
+                status="completed",
+                detail={
+                    "action": "create",
+                    "task_id": task.id,
+                    "branch": worktree.branch,
+                    "worktree_path": str(worktree.path),
+                    "repo_root": str(self._worktree_manager().repo_root),
+                    "base_ref": worktree.base_ref,
+                },
+            )
+            last_id = create_id
         revision = 0
         while True:
-            attempt = self._attempt(task, package, last_id, revision)
+            attempt = self._attempt(
+                task, package, last_id, revision, worktree=worktree
+            )
             if attempt.outcome is not None:
-                return attempt.outcome
+                outcome = attempt.outcome
+                keep_worktree = outcome.status == APPROVED or (
+                    outcome.detail.startswith("human-gated")
+                )
+                if worktree is not None and not keep_worktree:
+                    self._cleanup_worktree(
+                        task, worktree, outcome.detail or outcome.status, True
+                    )
+                return outcome
             blocked = self._apply_revision(task, package, attempt)
             if blocked is not None:
+                if worktree is not None:
+                    self._cleanup_worktree(
+                        task, worktree, blocked.detail or blocked.status, True
+                    )
                 return blocked
             revision += 1
             last_id = attempt.parent_id
@@ -681,7 +865,8 @@ class ChiefEngineer:
             transcript_dir=self.transcript_dir,
             reviewer_role=self.reviewer_role, token_cap=self.token_cap,
             max_steps_per_run=self.max_steps, mission_id=self.mission_id,
-            plugins=self.plugins,
+            plugins=self.plugins, worktree_isolation=self.worktree_isolation,
+            worktree_manager=self.worktree_manager,
         )
 
     def _execute_isolated(self, task_id: str,
@@ -770,6 +955,8 @@ class ChiefEngineer:
         """
         if not self.mission_id:
             self.mission_id = f"mission-{_tag()}"
+        if self.worktree_isolation and self.worktree_manager is None:
+            self.worktree_manager = WorktreeManager(self._worktree_repo_root())
         if recover:
             from forge.recovery import plan_recovery
 

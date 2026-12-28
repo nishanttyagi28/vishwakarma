@@ -35,14 +35,18 @@ from forge.ledger import (
     CHANGES_REQUESTED,
     FOUNDER,
     IN_PROGRESS,
+    KIND_REPORT,
     KIND_VERDICT,
+    KIND_WORKTREE,
     READY,
     REVIEW,
     TESTING,
+    LedgerError,
     TaskLedger,
 )
 from forge.model.base import ModelBackend
 from forge.permissions import PermissionChecker
+from forge.worktree import DiffSummary, WorktreeError, WorktreeManager
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = REPO_ROOT / "forge.yaml"
@@ -181,6 +185,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="model backend; 'fake' is scripted/no-network, "
                              "'openai' uses FORGE_OPENAI_* env configuration")
     csub.add_parser("report")
+
+    p_bundle = sub.add_parser("pr-bundle", help="Markdown PR description bundle for a task")
+    p_bundle.add_argument("task_id")
     return parser
 
 
@@ -388,6 +395,224 @@ def _handle_ui(args: argparse.Namespace, ledger: TaskLedger) -> list[str]:
     return out
 
 
+def _worktree_metadata(ledger: TaskLedger, task_id: str) -> dict[str, object]:
+    meta: dict[str, object] = {}
+    handoffs = ledger.handoffs_for(task_id)
+    for handoff in handoffs:
+        if handoff.kind != KIND_WORKTREE:
+            continue
+        detail = handoff.detail
+        if detail.get("action") == "cleanup":
+            meta["cleaned_up"] = True
+            if detail.get("error"):
+                meta["cleanup_error"] = str(detail["error"])
+        for key in ("branch", "worktree_path", "repo_root", "base_ref"):
+            value = detail.get(key)
+            if isinstance(value, str) and value:
+                meta[key] = value
+        raw_files = detail.get("files_changed")
+        if isinstance(raw_files, list):
+            meta["files_changed"] = [str(name) for name in raw_files]
+        insertions = detail.get("insertions")
+        if isinstance(insertions, int) and not isinstance(insertions, bool):
+            meta["insertions"] = insertions
+        deletions = detail.get("deletions")
+        if isinstance(deletions, int) and not isinstance(deletions, bool):
+            meta["deletions"] = deletions
+        has_conflicts = detail.get("has_conflicts")
+        if isinstance(has_conflicts, bool):
+            meta["has_conflicts"] = has_conflicts
+        conflicting = detail.get("conflicting_files")
+        if isinstance(conflicting, list):
+            meta["conflicting_files"] = [str(name) for name in conflicting]
+    if "files_changed" not in meta:
+        for handoff in reversed(handoffs):
+            if handoff.kind == KIND_REPORT:
+                raw_report_files = handoff.detail.get("files_changed")
+                if isinstance(raw_report_files, list):
+                    meta["files_changed"] = [str(name) for name in raw_report_files]
+                break
+    return meta
+
+
+def _fresh_pr_diff(
+    meta: dict[str, object], config: ForgeConfig, task_id: str
+) -> DiffSummary | None:
+    raw_path = meta.get("worktree_path")
+    if not isinstance(raw_path, str):
+        return None
+    worktree_path = Path(raw_path)
+    if not worktree_path.is_dir():
+        return None
+    raw_root = meta.get("repo_root")
+    repo_root = Path(raw_root) if isinstance(raw_root, str) and raw_root else None
+    if repo_root is None:
+        for workspace in config.workspaces.values():
+            if (Path(workspace) / ".git").exists():
+                repo_root = Path(workspace)
+                break
+    if repo_root is None:
+        return None
+    try:
+        manager = WorktreeManager(repo_root, worktree_path.parent)
+        return manager.diff_summary(task_id)
+    except WorktreeError:
+        return None
+
+
+def _gate_bundle_lines(ledger: TaskLedger, task_id: str) -> list[str]:
+    latest: dict[str, tuple[str, dict[str, object]]] = {}
+    order: list[str] = []
+    for result in ledger.gate_results(task_id):
+        try:
+            payload = json.loads(result.payload)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        name = str(payload.get("gate", "gate"))
+        if name not in latest:
+            order.append(name)
+        latest[name] = (result.payload_sha256, payload)
+    if not order:
+        return ["- (no trusted gate results recorded)"]
+    lines: list[str] = []
+    for name in order:
+        digest, payload = latest[name]
+        status = "PASS" if payload.get("passed") is True else "FAIL"
+        exit_code = payload.get("exit_code", "?")
+        lines.append(
+            f"- **{name}**: {status} (exit {exit_code}) payload_sha256=`{digest}`"
+        )
+    return lines
+
+
+def _verdict_bundle_lines(ledger: TaskLedger, task_id: str) -> list[str]:
+    verdict = ledger.latest_verdict(task_id)
+    if verdict is None:
+        return ["- (no independent reviewer verdict recorded)"]
+    raw_findings = verdict.detail.get("findings", [])
+    findings = (
+        [str(item) for item in raw_findings]
+        if isinstance(raw_findings, list) else []
+    )
+    lines = [
+        f"- Reviewer: `{verdict.sender}`",
+        f"- Verdict: **{verdict.detail.get('verdict', 'UNKNOWN')}**",
+        f"- Verified: {verdict.verified}",
+        f"- Handoff: `{verdict.id}` at {verdict.at}",
+    ]
+    if findings:
+        lines.append("- Findings: " + "; ".join(findings))
+    return lines
+
+
+def _handle_pr_bundle(
+    args: argparse.Namespace, ledger: TaskLedger, config: ForgeConfig
+) -> CliResult:
+    task_id = str(args.task_id)
+    try:
+        task = ledger.get(task_id)
+    except LedgerError as exc:
+        return CliResult(f"error: {exc}", EXIT_ERROR)
+    handoffs = ledger.handoffs_for(task.id)
+    meta = _worktree_metadata(ledger, task.id)
+    fresh = _fresh_pr_diff(meta, config, task.id)
+    if fresh is not None:
+        files = fresh.files_changed
+        insertions = fresh.insertions
+        deletions = fresh.deletions
+        unified_diff = fresh.unified_diff
+    else:
+        raw_files = meta.get("files_changed")
+        files = [str(name) for name in raw_files] if isinstance(raw_files, list) else []
+        raw_ins = meta.get("insertions", 0)
+        raw_del = meta.get("deletions", 0)
+        insertions = raw_ins if isinstance(raw_ins, int) else 0
+        deletions = raw_del if isinstance(raw_del, int) else 0
+        unified_diff = ""
+
+    out: list[str] = []
+    _print(out, f"# PR Bundle: {task.id} — {task.title}")
+    _print(out, "")
+    _print(out, "## Summary")
+    _print(out, f"- Task: `{task.id}` — {task.title}")
+    _print(out, f"- Status: **{task.status}**")
+    _print(out, f"- Role: `{task.assignee_role}`")
+    if task.scope:
+        _print(out, f"- Scope: {task.scope}")
+    if task.acceptance:
+        _print(out, f"- Acceptance: {task.acceptance}")
+    branch = meta.get("branch")
+    worktree_path = meta.get("worktree_path")
+    if isinstance(branch, str) and branch:
+        _print(out, f"- Worktree branch: `{branch}`")
+    if isinstance(worktree_path, str) and worktree_path:
+        _print(out, f"- Worktree path: `{worktree_path}`")
+    has_conflicts = meta.get("has_conflicts")
+    if isinstance(has_conflicts, bool):
+        if has_conflicts:
+            raw_conflicts = meta.get("conflicting_files")
+            conflict_files = (
+                ", ".join(str(name) for name in raw_conflicts)
+                if isinstance(raw_conflicts, list) else ""
+            )
+            _print(out, f"- Merge conflicts: **YES** ({conflict_files or 'unknown'})")
+        else:
+            _print(out, "- Merge conflicts: none")
+    _print(out, "")
+    _print(out, "## Changed files")
+    if files:
+        for name in files:
+            _print(out, f"- `{name}`")
+    else:
+        _print(out, "- (none recorded)")
+    _print(out, "")
+    _print(out, "## Diff stats")
+    _print(
+        out,
+        f"- {len(files)} file(s) changed, {insertions} insertions(+), "
+        f"{deletions} deletions(-)",
+    )
+    if unified_diff.strip():
+        _print(out, "")
+        _print(out, "```diff")
+        _print(out, unified_diff.rstrip("\n"))
+        _print(out, "```")
+    elif isinstance(worktree_path, str) and worktree_path:
+        _print(out, "- Unified diff unavailable (worktree no longer present); "
+                    "stats from ledger metadata.")
+    _print(out, "")
+    _print(out, "## Trusted gates")
+    for line in _gate_bundle_lines(ledger, task.id):
+        _print(out, line)
+    _print(out, "")
+    _print(out, "## Independent reviewer verdict")
+    for line in _verdict_bundle_lines(ledger, task.id):
+        _print(out, line)
+    _print(out, "")
+    _print(out, "## Forge Trace handoff chain")
+    if not handoffs:
+        _print(out, "- (no handoffs recorded)")
+    for handoff in handoffs:
+        parent = f" parent=`{handoff.parent_id}`" if handoff.parent_id else ""
+        _print(
+            out,
+            f"- [{handoff.seq}] `{handoff.id}` {handoff.at} "
+            f"`{handoff.sender}` -> `{handoff.receiver}` **{handoff.kind}** "
+            f"status={handoff.status} verified={handoff.verified}{parent}",
+        )
+    _print(out, "")
+    _print(out, "## Token and cost summary")
+    usage = ledger.summarize_usage(ledger.usage_for_task(task.id))
+    _print(out, f"- Model calls: {usage.calls}")
+    _print(out, f"- Prompt tokens: {usage.prompt_tokens}")
+    _print(out, f"- Completion tokens: {usage.completion_tokens}")
+    _print(out, f"- Total tokens: {usage.total_tokens}")
+    _print(out, f"- Cost USD: ${usage.cost_usd:.6f}")
+    return CliResult("\n".join(out))
+
+
 def _build_models(grants: Mapping[str, object], kind: str,
                   config: ForgeConfig) -> dict[str, ModelBackend]:
     from forge.model.fake import FakeModel
@@ -464,6 +689,8 @@ def execute_result(argv: list[str], config_path: Path, db_path: Path) -> CliResu
             return CliResult("\n".join(_handle_trace(args, ledger)))
         if args.cmd == "ui":
             return CliResult("\n".join(_handle_ui(args, ledger)))
+        if args.cmd == "pr-bundle":
+            return _handle_pr_bundle(args, ledger, config)
         return CliResult("\n".join(_handle_chief(args, ledger, config, config_path)))
     finally:
         ledger.close()

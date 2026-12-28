@@ -142,6 +142,7 @@ KIND_GATES = "gates"  # trusted gate runner result
 KIND_FAILURE = "failure"  # receiver produced no valid result
 KIND_RETRY = "retry"  # bounded retry after issues
 KIND_BLOCK = "block"  # escalation to a human
+KIND_WORKTREE = "worktree"  # isolated worktree creation/diff/cleanup
 
 HANDOFF_STATUSES = {"completed", "failed", "blocked", "pending"}
 
@@ -688,7 +689,7 @@ class TaskLedger:
         from .prompting.secrets import redact_text  # lazy: avoids import cycle
         if kind not in {
             KIND_DISPATCH, KIND_REPORT, KIND_VERDICT, KIND_GATES,
-            KIND_FAILURE, KIND_RETRY, KIND_BLOCK,
+            KIND_FAILURE, KIND_RETRY, KIND_BLOCK, KIND_WORKTREE,
         }:
             raise LedgerError(f"unknown handoff kind: {kind!r}")
         if status not in HANDOFF_STATUSES:
