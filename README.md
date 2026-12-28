@@ -2,6 +2,8 @@
 
 > A persistent, auditable, local AI engineering organisation.
 
+> **Work in Progress (v2.0):** Git worktree isolation and `forge pr-bundle` are implemented; MCP tool bridge, sandboxed runner, eval harness, and live Control Room UI are in progress.
+
 [![CI](https://github.com/nishanttyagi28/vishwakarma/actions/workflows/ci.yml/badge.svg)](https://github.com/nishanttyagi28/vishwakarma/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
